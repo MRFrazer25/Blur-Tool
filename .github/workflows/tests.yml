@@ -47,6 +47,23 @@ jobs:
       - name: Tests
         run: python -m pytest -q
 
-      # Audits the exact versions installed above, so nothing is downloaded twice
+      # Audits the exact versions installed above, so nothing is downloaded twice.
+      # Fails only when there's a fixed release to move to. Advisories with no fix yet are shown as
+      # warnings: nothing in this repo can resolve them, and blocking the deploy would just freeze
+      # the Space on old code until upstream ships a patch.
       - name: Known-vulnerable dependencies (pip-audit)
-        run: pip-audit
+        run: |
+          pip-audit -f json -o audit.json || true
+          python - <<'PYEOF'
+          import json, sys
+          fixable = 0
+          for dep in json.load(open("audit.json"))["dependencies"]:
+              for vuln in dep.get("vulns", []):
+                  tag = f"{dep['name']} {dep['version']}: {vuln['id']}"
+                  if vuln["fix_versions"]:
+                      fixable += 1
+                      print(f"::error::{tag} — fixed in {', '.join(vuln['fix_versions'])}")
+                  else:
+                      print(f"::warning::{tag} — no fixed release yet")
+          sys.exit(1 if fixable else 0)
+          PYEOF
