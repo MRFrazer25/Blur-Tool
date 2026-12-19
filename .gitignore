@@ -61,3 +61,7 @@ test_images/
 
 # Local tool settings
 .claude/
+
+# Claude Code (personal files)
+CLAUDE.md
+CLAUDE.local.md
