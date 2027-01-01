@@ -1,12 +1,14 @@
 # Blur Tool
 
 [![Tests](https://github.com/MRFrazer25/Blur-Tool/actions/workflows/tests.yml/badge.svg)](https://github.com/MRFrazer25/Blur-Tool/actions/workflows/tests.yml)
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](https://github.com/MRFrazer25/Blur-Tool/blob/main/LICENSE)
+[![License: AGPL-3.0](https://img.shields.io/badge/license-AGPL--3.0-blue.svg)](https://github.com/MRFrazer25/Blur-Tool/blob/main/LICENSE)
 [![Open in Hugging Face Spaces](https://huggingface.co/datasets/huggingface/badges/resolve/main/open-in-hf-spaces-sm.svg)](https://huggingface.co/spaces/mattrf/Blur-Tool)
 
 An intelligent image privacy application that combines manual drawing tools with AI-powered object detection for precise area blurring. Built with Gradio ImageEditor and YOLO26 via Ultralytics, it processes images locally using OpenCV with configurable Gaussian blur kernels while providing both manual control and automated privacy suggestions.
 
-![Blur Tool with the 1927 Solvay Conference photo loaded, showing Faces only suggestions highlighted in red and the blurred result](docs/screenshot.png)
+![Blur Tool with an 1869 photo of the golden spike ceremony loaded, showing Faces only suggestions highlighted in red and the blurred result](docs/screenshot.png)
+
+Photo: Andrew J. Russell, 1869 (public domain). Restoration by Adam Cuerden.
 
 ## Features
 
@@ -82,7 +84,7 @@ The application workflow:
 2. **Mark Areas** using manual drawing tools or AI-generated privacy suggestions
 3. **Configure** blur strength using the intensity slider (10–100; stronger on larger photos)
 4. **Apply** Gaussian blur processing to marked regions with OpenCV
-5. **Download** the processed image with privacy areas blurred
+5. **Download** the processed image with privacy areas blurred. If you change the marks or the blur strength afterwards, the old result is removed until you apply blur again. Clearing the upload removes the photo, its marks and the result
 
 **AI Privacy Suggestions** has three detection modes:
 - **Whole objects:** boxes over people, vehicles (cars, buses, trucks, bicycles, motorcycles, trains, boats, airplanes), electronics (cell phones, laptops, TVs), and personal items (handbags, backpacks, suitcases)
@@ -98,9 +100,11 @@ Choose between manual precision drawing or AI-assisted detection based on your w
 * **Image Upload Issues:** Verify file format (JPG/PNG) and try different browser. Chrome provides best compatibility.
 * **Drawing Tools Not Working:** Firefox may have Canvas/WebGL rendering limitations. Try Chrome, Safari, or Edge for full functionality.
 * **Marking areas on a phone:** On phones, the Phone layout replaces the drawing editor (which phones can't run) with tap-to-mark: tap the photo to mark a circle to blur, set its size with Tap Mark Size, and use Undo Last Tap or Clear Taps to fix mistakes. Privacy Suggestions, Apply Blur and download work the same. For freehand drawing, open the page on a computer and choose Computer.
-* **AI Suggestions Unavailable:** Check internet connection for initial YOLO26 model downloads (three small models, about 20 MB total). Manual drawing tools will still work offline.
+* **AI Suggestions Unavailable:** Check internet connection for initial YOLO26 model downloads (three small models, about 20 MB total), then click Privacy Suggestions again. Manual drawing tools will still work offline.
 * **Application Won't Start:** Ensure Python 3.12+ and run `pip install -r requirements.txt`. A `TypeError` about `theme` or `css` in `launch()` means an older Gradio (5.x or earlier) is installed.
 * **Image Too Large:** Images over 40 megapixels are rejected. Resize them before uploading
+* **Animated PNGs:** These are refused, because only one picture could be blurred. Save the picture you need as a still PNG or JPG
+* **Cropping:** The drawing editor has no crop or resize tool, because marks would no longer line up with the original photo. Crop the photo before uploading, or crop the download
 * **Performance Issues:** Consider resizing large images before processing
 * **Blur Not Applied:** Ensure you've drawn areas or used AI suggestions before clicking "Apply Blur"
 
@@ -113,7 +117,7 @@ Where the photo goes depends on where the app is running. The same `app.py` show
 * The photo is processed on that computer. It is not uploaded anywhere. The YOLO files that download on first use are the models, not your photo
 * Gradio and Ultralytics analytics are turned off in the app
 * The stored image, suggestion marks, and download id use a 30-minute Gradio `time_to_live`, counted from the last time each value was saved. Each Apply Blur or Privacy Suggestions saves them again, so the 30 minutes restart while you are using the app. How Gradio deletes state and cached uploads is in [Gradio's resource cleanup guide](https://www.gradio.app/guides/resource-cleanup). Who can request a cached file is in [Gradio's file access guide](https://www.gradio.app/guides/file-access)
-* Downloads are new PNG files without the original photo's location or camera data. The session copy used for blurring is also a PNG saved without that EXIF
+* Downloads are new PNG files without the original photo's location or camera data. The session copy used for blurring is also a PNG saved without that EXIF. Colors are converted to sRGB instead of keeping the photo's color profile, and colors hidden under fully transparent areas are erased
 * No public share link is created unless you set `GRADIO_SHARE=True`. Anyone with that link sends their photos to your computer for processing
 
 **On the [Hugging Face Space](https://huggingface.co/spaces/mattrf/Blur-Tool):**
@@ -132,4 +136,6 @@ Where the photo goes depends on where the app is running. The same `app.py` show
 
 ## License
 
-MIT License - see the [LICENSE](LICENSE) file for details. 
+Copyright (c) 2025 Matthew Frazer
+
+GNU Affero General Public License v3.0 (AGPL-3.0) - see the [LICENSE](LICENSE) file for details. Ultralytics and its YOLO26 models, which Privacy Suggestions uses, are under the same license. If you run a changed version for other people, you have to offer them its source code.

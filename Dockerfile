@@ -19,7 +19,7 @@ RUN pip install -r requirements.txt
 # are not downloaded again on every `docker run --rm`.
 RUN python -c "from ultralytics import YOLO; [YOLO(w) for w in ('yolo26n.pt', 'yolo26n-seg.pt', 'yolo26n-pose.pt')]"
 
-COPY app.py .
+COPY app.py LICENSE ./
 
 RUN useradd --create-home --uid 1000 app
 USER app

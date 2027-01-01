@@ -6,7 +6,7 @@ colorTo: blue
 sdk: docker
 app_port: 7860
 pinned: false
-license: mit
+license: agpl-3.0
 short_description: 'Blur images with freedom: Powered by Python, Gradio, YOLO26'
 ---
 
@@ -70,4 +70,4 @@ Suggestions appear in a preview below the editor, and Apply Blur blurs them toge
 
 For a photo that should never leave your computer, run the app locally. See the GitHub repository.
 
-[GitHub](https://github.com/MRFrazer25/Blur-Tool)
+[Source code on GitHub](https://github.com/MRFrazer25/Blur-Tool) (AGPL-3.0)

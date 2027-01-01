@@ -48,7 +48,7 @@ jobs:
       - name: Assemble the Space
         run: |
           mkdir space
-          cp app.py Dockerfile requirements.txt space/
+          cp app.py Dockerfile LICENSE requirements.txt space/
           cp huggingface/README.md space/README.md
           ls space
 
