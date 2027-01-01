@@ -82,7 +82,7 @@ Keep the `127.0.0.1:` in the port mapping. With `-p 7860:7860`, Docker publishes
 The application workflow:
 1. **Upload** your image through drag-and-drop or file picker (PNG/JPG supported)
 2. **Mark Areas** using manual drawing tools or AI-generated privacy suggestions
-3. **Configure** blur strength using the intensity slider (10–100; stronger on larger photos)
+3. **Configure** blur strength using the intensity slider (10–100). The blur grows with the photo, and in small or long, narrow images with the size of the marked areas. Very large text in a photo can need more than the default, so check the result
 4. **Apply** Gaussian blur processing to marked regions with OpenCV
 5. **Download** the processed image with privacy areas blurred. If you change the marks or the blur strength afterwards, the old result is removed until you apply blur again. Clearing the upload removes the photo, its marks and the result
 

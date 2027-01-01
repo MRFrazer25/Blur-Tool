@@ -131,6 +131,7 @@ Image.MAX_IMAGE_PIXELS = MAX_IMAGE_PIXELS  # Pillow rejects decompression bombs 
 MIN_BLUR_STRENGTH = 10
 MAX_BLUR_STRENGTH = 100
 DEFAULT_BLUR_STRENGTH = 50
+SMALL_IMAGE_SIDE = 600  # Images with a shorter side below this can get a stronger blur, so text in them is hidden
 MAX_EDITOR_LAYERS = 10
 MAX_UPLOAD_FILE_SIZE = "25mb"
 # ImageEditor on phones reloads the tab if it has to hold a full camera photo or screenshot.
@@ -429,13 +430,23 @@ def validate_editor_payload(editor_data, original_image):
             return None, None, "A drawing layer does not match the uploaded image size. Please upload again."
     return source, layers, None
 
-def blur_sigma_for_image(strength, height, width):
-    """Maps slider percent to a Gaussian sigma that scales with the shorter image side."""
+def mark_thickness(mask):
+    """Diameter in pixels of the largest circle that fits inside the marked areas."""
+    padded = cv2.copyMakeBorder(mask, 1, 1, 1, 1, cv2.BORDER_CONSTANT, value=0)
+    return 2 * float(cv2.distanceTransform(padded, cv2.DIST_L2, 3).max())
+
+def blur_sigma_for_image(strength, height, width, mask=None):
+    """Maps slider percent to a Gaussian sigma that scales with the shorter image side. In a small or
+    long, narrow image that alone leaves text readable (a one-line crop is hardly taller than its text),
+    so there the blur also scales with the thickness of the marked areas."""
     min_dim = max(1, min(int(height), int(width)))
+    limit = max(SMALL_IMAGE_SIDE, max(int(height), int(width)) / 2)
+    if mask is not None and min_dim < limit:
+        min_dim = max(min_dim, min(limit, 10 * mark_thickness(mask)))
     span = MAX_BLUR_STRENGTH - MIN_BLUR_STRENGTH
     t = 0.0 if span <= 0 else (float(strength) - MIN_BLUR_STRENGTH) / span
     t = min(1.0, max(0.0, t))
-    # 1.5% to 8% of the shorter side; floor of 2 px so the weakest setting is never a no-op
+    # 1.5% to 8% of that side; floor of 2 px so the weakest setting is never a no-op
     return max(2.0, (0.015 + 0.065 * t) * min_dim)
 
 # Blurred output files created by this app, keyed by a random ID. Sessions only ever hold the
@@ -538,7 +549,7 @@ def apply_gaussian_blur(image_np, mask_np_binary, blur_strength):
         raise ValueError("Image and mask dimensions mismatch. Cannot apply blur.")
 
     height, width = image_np.shape[:2]
-    sigma = blur_sigma_for_image(blur_strength, height, width)
+    sigma = blur_sigma_for_image(blur_strength, height, width, mask_np_binary)
     marked = mask_np_binary.astype(bool)
     has_alpha = image_np.shape[2] == 4
     source_np = image_np
