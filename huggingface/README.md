@@ -37,7 +37,7 @@ An intelligent image privacy application combining manual drawing tools with AI-
 1. **Navigate** to the Hugging Face Space URL in your browser.
 2. **Upload** your image through drag-and-drop or file picker (PNG/JPG supported).
 3. **Mark Areas** using manual drawing tools or AI-generated privacy suggestions.
-4. **Configure** blur strength using the intensity slider (10–100; stronger on larger photos).
+4. **Configure** blur strength using the intensity slider (10–100). The blur grows with the photo, and in small or long, narrow images with the size of the marked areas. Very large text in a photo can need more than the default, so check the result.
 5. **Apply** Gaussian blur processing to marked regions via the hosted service.
 6. **Download** the processed image directly from your browser with privacy areas blurred.
 

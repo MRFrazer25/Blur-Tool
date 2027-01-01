@@ -13,7 +13,7 @@ import httpx
 import numpy as np
 import pytest
 from gradio_client import Client, handle_file
-from PIL import Image, ImageCms, ImageDraw, ImageOps
+from PIL import Image, ImageCms, ImageDraw, ImageFont, ImageOps
 
 import app
 
@@ -332,6 +332,44 @@ def test_blur_sigma_scales_with_image_size():
     large = app.blur_sigma_for_image(app.MAX_BLUR_STRENGTH, 4000, 3000)
     assert small >= 2.0
     assert large > small * 10
+
+
+@pytest.mark.parametrize("size, font_size, text", [
+    ((900, 44), 32, "4929 1734 8605 2217 pat@example.com"),
+    ((320, 30), 14, "4929 1734 8605 2217 pat@example.com"),
+    ((300, 60), 40, "PIN 8306"),
+    ((500, 110), 90, "AB12 CDE"),
+    ((400, 176), 128, "8306"),
+    ((1000, 160), 32, "4929 1734 8605 2217 pat@example.com"),
+    ((1280, 90), 60, "4929 1734 8605 2217 pat@example.com"),
+    ((640, 480), 40, "4929 1734 PIN 8306"),
+    ((1280, 720), 32, "4929 1734 8605 2217 pat@example.com"),
+])
+def test_marked_text_is_unreadable_at_the_default_strength(size, font_size, text):
+    img = Image.new("RGB", size, "white")
+    draw = ImageDraw.Draw(img)
+    font = ImageFont.load_default(font_size)
+    center = (size[0] // 2, size[1] // 2)
+    draw.text(center, text, font=font, fill="black", anchor="mm")
+    box = [int(v) for v in draw.textbbox(center, text, font=font, anchor="mm")]
+    box = (max(0, box[0] - 3), max(0, box[1] - 3), min(size[0], box[2] + 3), min(size[1], box[3] + 3))
+    output, _status, download, temp_id, *_rest = app.handle_blur_click(
+        _editor(img, [_brush_layer(size, box)]), app.encode_stored_image(img), None, False, None, app.DEFAULT_BLUR_STRENGTH)
+    assert output is not None
+    with Image.open(_update_field(download, "value")["path"]) as result:
+        blurred = np.array(result.convert("L").crop(box))
+    app.remove_temp_file(temp_id)
+    assert blurred.std() < 0.2 * np.array(img.convert("L").crop(box)).std()
+
+
+def test_marks_do_not_change_the_blur_of_ordinary_photos():
+    for height, width in ((600, 800), (1080, 1920), (3000, 4000)):
+        mask = np.ones((height, width), dtype=np.uint8)
+        assert app.blur_sigma_for_image(50, height, width, mask) == app.blur_sigma_for_image(50, height, width)
+    # A small mark in a long screenshot doesn't need more blur than usual either
+    mask = np.zeros((6000, 1080), dtype=np.uint8)
+    mask[100:160, 100:900] = 1
+    assert app.blur_sigma_for_image(50, 6000, 1080, mask) == app.blur_sigma_for_image(50, 6000, 1080)
 
 
 def test_validate_requires_original_and_matching_sizes(monkeypatch):
