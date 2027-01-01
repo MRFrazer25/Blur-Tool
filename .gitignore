@@ -9,9 +9,13 @@ build/
 dist/
 *.egg-info/
 *.egg
+.pytest_cache/
+.ruff_cache/
 
 # Environments
 .env
+.env.*
+!.env.example
 .venv
 env/
 venv/

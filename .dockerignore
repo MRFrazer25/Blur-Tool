@@ -18,4 +18,3 @@ huggingface/
 *.log
 blurred_*.png
 README.md
-LICENSE

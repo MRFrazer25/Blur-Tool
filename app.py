@@ -1,8 +1,11 @@
 import gradio as gr
 import numpy as np
 import cv2
-from PIL import Image, ImageDraw, ImageOps, UnidentifiedImageError
+from PIL import Image, ImageCms, ImageDraw, ImageOps, UnidentifiedImageError
 import atexit
+import functools
+import hashlib
+import inspect
 import io
 import os
 import shutil
@@ -77,9 +80,8 @@ DETECTION_MODELS = {
 }
 
 # Models are loaded on first use (each downloads from Ultralytics on first run).
-# If one fails, only that mode is unavailable.
+# If one fails, only that mode is unavailable, and the next click tries it again.
 yolo_models = {}
-_yolo_failed_modes = set()
 _yolo_load_lock = threading.Lock()
 
 def get_yolo_model(mode):
@@ -87,8 +89,6 @@ def get_yolo_model(mode):
     with _yolo_load_lock:
         if mode in yolo_models:
             return yolo_models[mode]
-        if mode in _yolo_failed_modes:
-            return None
         weights = DETECTION_MODELS.get(mode)
         if not weights:
             return None
@@ -98,9 +98,15 @@ def get_yolo_model(mode):
             logger.info(f"{weights} loaded successfully.")
             return yolo_models[mode]
         except Exception as e:
-            _yolo_failed_modes.add(mode)
-            logger.error(f"Failed to load {weights}: {e}. The '{mode}' suggestion mode will be unavailable.", exc_info=True)
+            logger.error(f"Failed to load {weights}: {e}. The '{mode}' suggestion mode is unavailable for now.", exc_info=True)
             return None
+
+def forget_last_photo(model):
+    """Drops the photo that Ultralytics keeps in a model after a run. Models stay loaded for the life of the
+    app, so the photo would otherwise outlive its session. The weights stay ready for the next run."""
+    predictor = getattr(model, "predictor", None)
+    if predictor is not None:
+        predictor.dataset = predictor.batch = predictor.results = predictor.plotted_img = None
 
 # Object classes (COCO) suggested for blurring, and the minimum detection confidence
 PRIVACY_TARGET_CLASSES = {
@@ -149,6 +155,7 @@ _PHONE_UA_MARKERS = (
 
 # Resource limits for a public deployment
 MAX_QUEUED_REQUESTS = 20         # Further requests get a "busy" error instead of piling up
+MAX_QUEUED_PER_VISITOR = 10      # So one visitor's fast tapping can't fill the whole queue
 # Every page view creates a session (even without an upload), so the cap must leave room for
 # passive visitors; sessions without an upload hold almost nothing.
 MAX_STORED_SESSIONS = 100        # Least recently used sessions beyond this are dropped from memory
@@ -176,9 +183,28 @@ def is_within_temp_dir(path):
             continue
     return False
 
-def encode_stored_image(img):
-    """Compresses an uploaded image to PNG bytes (RGB unless alpha is actually used).
-    Palette and grayscale PNGs with transparency keep it (stored as RGBA)."""
+def to_srgb(img, profile_bytes):
+    """RGB or RGBA image with its colors converted from an embedded color profile to sRGB. The download
+    has no profile (one can name the camera or screen), so unconverted wide-gamut colors would look dull."""
+    try:
+        profile = ImageCms.ImageCmsProfile(io.BytesIO(profile_bytes))
+        color_space = profile.profile.xcolor_space.strip()
+        if color_space not in ("RGB", "GRAY") or "srgb" in ImageCms.getProfileDescription(profile).lower():
+            return img
+        colors = img.getchannel("R") if color_space == "GRAY" else img.convert("RGB")
+        converted = ImageCms.profileToProfile(colors, profile, ImageCms.createProfile("sRGB"), outputMode="RGB")
+    except (ImageCms.PyCMSError, OSError, ValueError) as e:
+        logger.warning(f"Ignored an unusable color profile: {e}")
+        return img
+    if img.mode == "RGBA":
+        converted.putalpha(img.getchannel("A"))
+    return converted
+
+
+def prepare_image(img):
+    """The uploaded image as RGB in sRGB colors, or as RGBA if it uses transparency.
+    Palette and grayscale PNGs with transparency keep it. Colors hidden under fully transparent
+    pixels are erased: no preview shows them, but the download would still contain them."""
     if img.mode in ("RGBA", "LA", "PA") or "transparency" in img.info:
         rgba = img if img.mode == "RGBA" else img.convert("RGBA")
         alpha_min = rgba.getextrema()[3][0]
@@ -187,26 +213,52 @@ def encode_stored_image(img):
         stored = img
     else:
         stored = img.convert("RGB")
+    if img.info.get("icc_profile") and img.mode != "CMYK":
+        stored = to_srgb(stored, img.info["icc_profile"])
+    if stored.mode == "RGBA":
+        pixels = np.array(stored)
+        pixels[pixels[:, :, 3] == 0] = 0
+        stored = Image.fromarray(pixels)
+    return stored
+
+
+def encode_stored_image(img):
+    """Compresses an uploaded image to PNG bytes, after prepare_image."""
     buf = io.BytesIO()
-    stored.save(buf, format="PNG")
+    prepare_image(img).save(buf, format="PNG", icc_profile=None)
     return buf.getvalue()
+
+
+def capped_size(size, max_side):
+    """(width, height) of capped_preview for an image of this size."""
+    width, height = size
+    long_side = max(width, height)
+    if long_side <= max_side:
+        return width, height
+    scale = max_side / float(long_side)
+    return max(1, int(round(width * scale))), max(1, int(round(height * scale)))
+
 
 def capped_preview(img, max_side):
     """Smaller copy of img. Same aspect ratio; long side at most max_side."""
     if img is None:
         return None
-    width, height = img.size
-    long_side = max(width, height)
-    if long_side <= max_side:
-        return img
-    scale = max_side / float(long_side)
-    new_size = (max(1, int(round(width * scale))), max(1, int(round(height * scale))))
-    return img.resize(new_size, Image.Resampling.LANCZOS)
+    new_size = capped_size(img.size, max_side)
+    return img if new_size == img.size else img.resize(new_size, Image.Resampling.LANCZOS)
 
 
 def editor_preview(img):
     """Smaller copy for ImageEditor. Same aspect ratio; long side at most MAX_EDITOR_SIDE."""
     return capped_preview(img, MAX_EDITOR_SIDE)
+
+
+def on_checkerboard(img):
+    """RGB copy with transparent areas shown as a light checkerboard. Dropping the alpha channel instead
+    would hide text or shapes that only transparency draws, although the download still shows them."""
+    rows, columns = np.indices((img.height, img.width)) // 8
+    board = np.where((rows + columns) % 2, 255, 200).astype(np.uint8)
+    rgba = img.convert("RGBA")
+    return Image.composite(rgba.convert("RGB"), Image.fromarray(board).convert("RGB"), rgba.getchannel("A"))
 
 
 def screen_preview(img):
@@ -216,17 +268,14 @@ def screen_preview(img):
         return None
     if preview.mode in ("RGB", "L"):
         return preview
+    if preview.mode in ("RGBA", "LA", "PA") or "transparency" in preview.info:
+        return on_checkerboard(preview)
     return preview.convert("RGB")
 
 
 def screen_size(size):
     """(width, height) of screen_preview for an image of this size."""
-    width, height = size
-    long_side = max(width, height)
-    if long_side <= MAX_SCREEN_SIDE:
-        return width, height
-    scale = MAX_SCREEN_SIDE / float(long_side)
-    return max(1, int(round(width * scale))), max(1, int(round(height * scale)))
+    return capped_size(size, MAX_SCREEN_SIDE)
 
 
 def normalize_tap_marks(taps):
@@ -254,14 +303,14 @@ def taps_to_mask(taps, size):
 
 
 def tap_view(source, taps):
-    """Phone preview of the photo with tapped areas tinted red (drawn at preview size)."""
+    """Phone preview of the photo with tapped areas tinted red. The marks are the ones the blur uses, scaled
+    down: on a very long screenshot, circles drawn at preview size would show them in the wrong place."""
     preview = screen_preview(source)
     taps = normalize_tap_marks(taps)
     if preview is None or not taps:
         return preview
-    scale = preview.width / float(source.width)
-    scaled = [(x * scale, y * scale, r * scale) for x, y, r in taps]
-    return render_marks_preview(preview, taps_to_mask(scaled, preview.size)).convert("RGB")
+    marks = cv2.resize(taps_to_mask(taps, source.size), preview.size, interpolation=cv2.INTER_AREA)
+    return render_marks_preview(preview, marks).convert("RGB")
 
 
 def is_phone_user_agent(user_agent):
@@ -270,15 +319,6 @@ def is_phone_user_agent(user_agent):
         return False
     ua = user_agent.lower()
     return any(marker in ua for marker in _PHONE_UA_MARKERS)
-
-
-def same_aspect(size_a, size_b, tol=0.02):
-    """True when two (width, height) sizes have about the same aspect ratio."""
-    width_a, height_a = size_a
-    width_b, height_b = size_b
-    if min(width_a, height_a, width_b, height_b) <= 0:
-        return False
-    return abs((width_a / height_a) - (width_b / height_b)) <= tol
 
 
 def scale_mask_to_image(mask, size):
@@ -303,6 +343,10 @@ def decode_stored_image(data):
             return img.copy()
     except (UnidentifiedImageError, OSError, ValueError):
         return None
+
+def photo_id(stored):
+    """Short name for a stored photo, so the page can say which photo its drawing editor holds."""
+    return hashlib.sha256(stored).hexdigest() if isinstance(stored, (bytes, bytearray)) else None
 
 def pack_marks(mask):
     """Stores a 0/1 mask as (height, width, packed bits) instead of a full-size array."""
@@ -345,6 +389,10 @@ def editor_matches_upload(flag):
     None (expired or never set) keeps the old behavior, so brush strokes are never silently dropped."""
     return flag is not False
 
+# Saved instead of marks when there are none on purpose: removed, nothing found, or a new photo.
+# Expired marks read as None, so Apply Blur can tell the two apart.
+NO_SUGGESTIONS = False
+
 def suggestions_were_requested(flag):
     """True when the client says Privacy Suggestions are still expected to be applied."""
     return flag in (True, 1, "1", "true", "True")
@@ -368,8 +416,9 @@ def validate_editor_payload(editor_data, original_image):
         # Phone uploads never load the drawing editor. Suggestions and blur still work.
         return source, [], None
     background = editor_data["background"]
-    if background.size != source.size and not same_aspect(background.size, source.size):
-        return None, None, "The editor image does not match the uploaded image. Please upload again."
+    if background.size != capped_size(source.size, MAX_EDITOR_SIDE):
+        # Cropped or resized since it was loaded: nothing says where on the photo its strokes belong
+        return None, None, "The editor image does not match the uploaded image, so your marks can't be placed on it. Please upload again."
     layers = editor_data.get("layers") or []
     if not isinstance(layers, list):
         return None, None, "Internal error: drawing layers are invalid."
@@ -481,41 +530,53 @@ def apply_gaussian_blur(image_np, mask_np_binary, blur_strength):
     """
     Applies a size-scaled Gaussian blur to marked regions.
     Strength is a percent (MIN_BLUR_STRENGTH–MAX_BLUR_STRENGTH), not a pixel kernel.
-    Preserves an alpha channel when the input has one.
+    An alpha channel is kept, and blurred in the marked regions like the colors: in a transparent
+    PNG it can draw the text or shape by itself. Colors count by their opacity, so transparent pixels
+    add none.
     """
     if image_np.shape[:2] != mask_np_binary.shape:
-        logger.error("Image and mask dimensions mismatch. Cannot apply blur.")
-        return image_np
+        raise ValueError("Image and mask dimensions mismatch. Cannot apply blur.")
 
     height, width = image_np.shape[:2]
     sigma = blur_sigma_for_image(blur_strength, height, width)
-    has_alpha = image_np.ndim == 3 and image_np.shape[2] == 4
-    rgb_image_np = image_np[:, :, :3]
-    alpha_channel_np = image_np[:, :, 3] if has_alpha else None
+    marked = mask_np_binary.astype(bool)
+    has_alpha = image_np.shape[2] == 4
+    source_np = image_np
+    if has_alpha:
+        # Colors multiplied by alpha, and alpha by 255 to match (16-bit, so nothing is lost)
+        source_np = image_np.astype(np.uint16)
+        source_np[:, :, :3] *= source_np[:, :, 3:]
+        source_np[:, :, 3] *= 255
 
     # Downscale before a large blur so 40 MP images stay interactive
     down = max(1, int(sigma / 8.0))
     if down > 1:
         small = cv2.resize(
-            rgb_image_np,
+            source_np,
             (max(1, width // down), max(1, height // down)),
             interpolation=cv2.INTER_AREA,
         )
         blurred_small = cv2.GaussianBlur(small, (0, 0), max(1.0, sigma / down))
-        blurred_rgb_np = cv2.resize(blurred_small, (width, height), interpolation=cv2.INTER_LINEAR)
+        blurred_np = cv2.resize(blurred_small, (width, height), interpolation=cv2.INTER_LINEAR)
     else:
         k_val = max(3, int(round(sigma * 6)) | 1)
-        blurred_rgb_np = cv2.GaussianBlur(rgb_image_np, (k_val, k_val), sigma)
+        blurred_np = cv2.GaussianBlur(source_np, (k_val, k_val), sigma)
 
-    mask_expanded_rgb = np.stack([mask_np_binary.astype(bool)] * 3, axis=-1)
-    blended_rgb_np = np.where(mask_expanded_rgb, blurred_rgb_np, rgb_image_np)
-    if has_alpha:
-        return np.dstack((blended_rgb_np, alpha_channel_np))
-    return blended_rgb_np
+    if not has_alpha:
+        return np.where(marked[:, :, np.newaxis], blurred_np, image_np)
+    pixels = blurred_np[marked].astype(np.float32)
+    alpha = pixels[:, 3:] / 255
+    pixels[:, :3] /= np.maximum(alpha, 1 / 255)
+    pixels[:, 3:] = alpha
+    pixels = np.clip(np.rint(pixels), 0, 255).astype(np.uint8)
+    pixels[pixels[:, 3] == 0] = 0
+    result = image_np.copy()
+    result[marked] = pixels
+    return result
 
-def _upload_return(editor, status, download, output, temp, stored, marks, preview, flag, uploaded, panel, editor_synced, taps):
-    """Shared 13-value return for upload/clear, in the order of the upload event's outputs."""
-    return (editor, status, download, output, temp, stored, marks, preview, flag, uploaded, panel, editor_synced, taps)
+def _upload_return(editor, status, download, output, temp, stored, marks, preview, flag, uploaded, panel, editor_synced, taps, editor_photo):
+    """Shared 14-value return for upload/clear, in the order of the upload event's outputs."""
+    return (editor, status, download, output, temp, stored, marks, preview, flag, uploaded, panel, editor_synced, taps, editor_photo)
 
 def _upload_error(message, current_temp_file_for_download, css_class="status-error"):
     """Upload/clear return that only shows a message: keeps the current image, marks and editor."""
@@ -525,7 +586,7 @@ def _upload_error(message, current_temp_file_for_download, css_class="status-err
         gr.DownloadButton(visible=False),
         None,
         current_temp_file_for_download,
-        *([gr.skip()] * 8),
+        *([gr.skip()] * 9),
     )
 
 
@@ -552,11 +613,27 @@ def handle_file_upload(uploaded_file_path, current_temp_file_for_download, ui_mo
                         f"Please resize it to under {MAX_IMAGE_PIXELS // 1_000_000} megapixels.",
                         current_temp_file_for_download,
                     )
+                if opened_img.format == "PNG" and opened_img.is_animated:
+                    return _upload_error(
+                        "Animated PNGs are not supported, because only one picture could be blurred. "
+                        "Please save the picture you need as a still PNG or JPG.",
+                        current_temp_file_for_download,
+                    )
                 # Apply camera rotation so phone photos are not shown sideways
                 img = ImageOps.exif_transpose(opened_img)
                 img.load()
-            stored_original = encode_stored_image(img)
-            source = img  # Same pixels as the stored copy; no need to decode it again
+            if img.mode.startswith("I;16"):
+                # Keep the high byte: Pillow's own conversion clips 16-bit gray to almost pure white
+                samples = np.asarray(img)
+                clear = img.info.get("transparency")  # The one gray value a PNG can mark as transparent
+                profile = img.info.get("icc_profile")
+                img = Image.fromarray((samples >> 8).astype(np.uint8))
+                if profile:
+                    img.info["icc_profile"] = profile
+                if clear is not None:
+                    img.putalpha(Image.fromarray(np.where(samples == clear, 0, 255).astype(np.uint8)))
+            source = prepare_image(img)  # Same pixels as the stored copy; no need to decode it again
+            stored_original = encode_stored_image(source)
             logger.info("Image loaded successfully.")
             
             # Clean up previous temporary file for download, if one exists
@@ -573,13 +650,14 @@ def handle_file_upload(uploaded_file_path, current_temp_file_for_download, ui_mo
                     None,
                     None,
                     stored_original,
-                    None,
+                    NO_SUGGESTIONS,
                     gr.update(value=None, visible=False),
                     False,
                     gr.update(value=None, visible=False),
                     gr.update(visible=True),
                     True,  # The editor now holds this upload
                     [],  # New image: clear phone taps
+                    photo_id(stored_original),
                 )
             return _upload_return(
                 gr.skip(),
@@ -591,13 +669,14 @@ def handle_file_upload(uploaded_file_path, current_temp_file_for_download, ui_mo
                 None,
                 None,
                 stored_original,
-                None,
+                NO_SUGGESTIONS,
                 gr.update(value=None, visible=False),
                 False,
                 gr.update(value=tap_view(source, []), visible=True),
                 gr.update(visible=False),
                 False,  # The hidden editor still holds any earlier image: ignore it
                 [],  # New image: clear phone taps
+                gr.skip(),
             )
         except (UnidentifiedImageError, Image.DecompressionBombError) as e:
             logger.warning(f"Rejected uploaded file: {e}")
@@ -610,11 +689,26 @@ def handle_file_upload(uploaded_file_path, current_temp_file_for_download, ui_mo
             logger.error(f"Error processing uploaded file: {e}", exc_info=True)
             return _upload_error("Error loading image. Please try a different file.", current_temp_file_for_download)
     
-    # Case: No file uploaded or file cleared - discard the result and any pending download.
-    # The editor is left as-is: emptying it after drawing leaves the Gradio 6 editor stuck
+    # Case: No file uploaded or file cleared - discard the photo, its marks, the result and any pending download.
+    # The editor is hidden instead of emptied: emptying it after drawing leaves the Gradio 6 editor stuck
     # loading, and the next upload replaces its contents anyway.
     remove_temp_file(current_temp_file_for_download)
-    return _upload_error("No file provided or file cleared.", None, css_class="status-info")
+    return _upload_return(
+        gr.skip(),
+        gr.HTML("No file provided or file cleared. Upload an image to begin.", elem_classes="status-info"),
+        gr.DownloadButton(visible=False),
+        None,
+        None,
+        None,
+        None,
+        gr.update(value=None, visible=False),
+        False,
+        gr.update(value=None, visible=False),
+        gr.update(visible=False),
+        False,  # The hidden editor still holds the cleared photo: ignore it
+        [],
+        gr.skip(),
+    )
 
 def _blur_status_return(output_image, status_html, download_button, temp_id, preview_update=None, suggestions_flag=None, refreshed_state=None):
     """Shared return shape for Apply Blur (includes preview + client suggestion flag).
@@ -634,7 +728,7 @@ def _blur_status_return(output_image, status_html, download_button, temp_id, pre
         taps,
     )
 
-def handle_blur_click(editor_data, original_image, saved_marks, suggestions_pending, current_temp_file_for_download, blur_strength_slider_value, editor_synced=None, tap_marks=None):
+def handle_blur_click(editor_data, original_image, saved_marks, suggestions_pending, current_temp_file_for_download, blur_strength_slider_value, editor_synced=None, tap_marks=None, editor_photo=None, request: gr.Request = None):
     """Applies blur to the marked areas (editor brush strokes, phone taps, and saved Privacy Suggestions marks)
     and prepares the result for download. Uses the validated original upload, never the
     editor background as a fallback. Refuses if suggestions were requested but the
@@ -661,7 +755,8 @@ def handle_blur_click(editor_data, original_image, saved_marks, suggestions_pend
 
     mask_shape = (source_pil.height, source_pil.width)
     suggestion_marks = unpack_marks(saved_marks, expected_shape=mask_shape)
-    if suggestions_were_requested(suggestions_pending) and suggestion_marks is None:
+    # The page can still expect suggestions that were removed after the button was pressed
+    if suggestions_were_requested(suggestions_pending) and suggestion_marks is None and saved_marks is not NO_SUGGESTIONS:
         return _blur_status_return(
             None,
             gr.HTML(
@@ -677,6 +772,14 @@ def handle_blur_click(editor_data, original_image, saved_marks, suggestions_pend
     background = editor_data.get("background") if editor_data else None
     if isinstance(background, Image.Image):
         final_mask_np_binary = layers_to_mask(layers_pil, background.size)
+        if final_mask_np_binary.any() and editor_photo is not None and editor_photo != photo_id(original_image):
+            # Apply Blur was pressed while another photo was loading, so these strokes are not for this one
+            return _blur_status_return(
+                None,
+                gr.HTML("Your brush strokes were drawn on another photo. Please mark this photo and press Apply Blur again.", elem_classes="status-error"),
+                gr.DownloadButton(visible=False),
+                current_temp_file_for_download,
+            )
         final_mask_np_binary = scale_mask_to_image(final_mask_np_binary, source_pil.size)
     else:
         final_mask_np_binary = np.zeros(mask_shape, dtype=np.uint8)
@@ -694,26 +797,48 @@ def handle_blur_click(editor_data, original_image, saved_marks, suggestions_pend
 
     remove_temp_file(current_temp_file_for_download)
 
-    if source_pil.mode == "RGBA":
-        source_np = np.array(source_pil)
-        result_mode = "RGBA"
-    else:
-        source_np = np.array(source_pil.convert("RGB"))
-        result_mode = "RGB"
-
-    blurred_image_np = apply_gaussian_blur(source_np, final_mask_np_binary, blur_strength)
-    blurred_image_pil = Image.fromarray(blurred_image_np, result_mode)
-
+    refreshed_state = (
+        original_image,
+        saved_marks,
+        editor_synced if editor_synced is not None else gr.skip(),
+        tap_marks if tap_marks is not None else gr.skip(),
+    )
     new_temp_file_for_download_path = None
     try:
+        if source_pil.mode == "RGBA":
+            source_np = np.array(source_pil)
+            result_mode = "RGBA"
+        else:
+            source_np = np.array(source_pil.convert("RGB"))
+            result_mode = "RGB"
+
+        blurred_image_np = apply_gaussian_blur(source_np, final_mask_np_binary, blur_strength)
+        blurred_image_pil = Image.fromarray(blurred_image_np, result_mode)
+
+        outdated_result = _blur_status_return(
+            None,
+            gr.HTML(OUTDATED_RESULT_MESSAGE, elem_classes="status-info"),
+            gr.DownloadButton(visible=False),
+            None,
+            refreshed_state=refreshed_state,
+        )
+        if request is not None and marks_change_waiting(request.session_hash):
+            return outdated_result
+
         os.makedirs(OUTPUT_DIR, exist_ok=True)
         with tempfile.NamedTemporaryFile(delete=False, suffix=".png", prefix="blurred_", dir=OUTPUT_DIR) as tmp_file:
+            new_temp_file_for_download_path = tmp_file.name  # Set first, so a failed save is cleaned up
             blurred_image_pil.save(tmp_file.name, "PNG")
-            new_temp_file_for_download_path = tmp_file.name
         logger.info(f"Blurred image saved to temporary file for download: {new_temp_file_for_download_path}")
+        result_preview = screen_preview(blurred_image_pil)
+
+        # Saving a large photo takes a while, so the marks can have changed since the check above
+        if request is not None and marks_change_waiting(request.session_hash):
+            os.remove(new_temp_file_for_download_path)
+            return outdated_result
 
         return _blur_status_return(
-            screen_preview(blurred_image_pil),
+            result_preview,
             gr.HTML(
                 "Blur applied successfully! Download your privacy-protected image below. "
                 "The file is a new PNG without the original photo's location or camera data.",
@@ -721,12 +846,7 @@ def handle_blur_click(editor_data, original_image, saved_marks, suggestions_pend
             ),
             gr.DownloadButton(value=new_temp_file_for_download_path, visible=True, label="Download Blurred Image"),
             register_output_file(new_temp_file_for_download_path),
-            refreshed_state=(
-                original_image,
-                saved_marks,
-                editor_synced if editor_synced is not None else gr.skip(),
-                tap_marks if tap_marks is not None else gr.skip(),
-            ),
+            refreshed_state=refreshed_state,
         )
     except Exception as e:
         logger.error(f"Error saving blurred image to temp file: {e}", exc_info=True)
@@ -769,7 +889,9 @@ def draw_object_outlines(draw, result, image_size):
     for i in _privacy_detections(result):
         polygon = [tuple(point) for point in result.masks.xy[i].tolist()]
         if len(polygon) >= 3:
-            draw.polygon(polygon, fill=SUGGESTION_FILL, outline=SUGGESTION_FILL, width=edge_px)
+            draw.polygon(polygon, fill=SUGGESTION_FILL)
+            # A polygon's own outline is drawn inside it, so a line along the edge does the growing
+            draw.line(polygon + polygon[:2], fill=SUGGESTION_FILL, width=2 * edge_px + 1, joint="curve")
             count += 1
     return count
 
@@ -810,7 +932,7 @@ SUGGESTION_MESSAGES = {
                  "No faces detected. Faces that are very small, hidden, or turned away can be missed. Try manual drawing instead."),
 }
 
-def handle_suggest_click(editor_data, original_image, detection_mode=MODE_OBJECTS, editor_synced=None):
+def handle_suggest_click(editor_data, original_image, detection_mode=MODE_OBJECTS, editor_synced=None, tap_marks=None):
     """Uses YOLO26 to detect privacy targets (whole objects, exact outlines, or faces).
 
     Each run replaces the previous suggestions. The detections are kept server-side as a mask and
@@ -819,16 +941,19 @@ def handle_suggest_click(editor_data, original_image, detection_mode=MODE_OBJECT
     while it is still syncing recent brush strokes can leave it stuck loading.
 
     Returns (status, download button, marks, preview image update, suggestions-pending flag,
-    original image). The original is re-saved on success so its 30-minute expiry restarts."""
+    original image, editor-in-sync flag, tap marks). The last three are re-saved on success so their
+    30-minute expiry restarts together; taps must never expire while the photo stays usable."""
+    refreshed_state = (
+        original_image,
+        editor_synced if editor_synced is not None else gr.skip(),
+        tap_marks if tap_marks is not None else gr.skip(),
+    )
     model = get_yolo_model(detection_mode)
     if model is None:
         return (
-            gr.HTML("Privacy Suggestions unavailable: the model for this detection mode is not loaded.", elem_classes="status-error"),
+            gr.HTML("Privacy Suggestions unavailable: the model for this detection mode could not be loaded. Please try again in a moment or mark areas manually.", elem_classes="status-error"),
             gr.DownloadButton(visible=False),
-            gr.skip(),
-            gr.skip(),
-            gr.skip(),
-            gr.skip()
+            *([gr.skip()] * 6)
         )
 
     if not editor_matches_upload(editor_synced):
@@ -838,15 +963,16 @@ def handle_suggest_click(editor_data, original_image, detection_mode=MODE_OBJECT
         return (
             gr.HTML(error, elem_classes="status-error"),
             gr.DownloadButton(visible=False),
-            gr.skip(),
-            gr.skip(),
-            gr.skip(),
-            gr.skip()
+            *([gr.skip()] * 6)
         )
 
     try:
-        # YOLO typically works best with RGB images
-        result = model(base_pil.convert("RGB"), conf=SUGGESTION_CONFIDENCE, verbose=False)[0]
+        # YOLO typically works best with RGB images. Gray behind transparent areas, so that the detector
+        # sees the same shapes as the user
+        visible_pil = base_pil
+        if base_pil.mode == "RGBA":
+            visible_pil = Image.alpha_composite(Image.new("RGBA", base_pil.size, (114, 114, 114, 255)), base_pil)
+        result = model(visible_pil.convert("RGB"), conf=SUGGESTION_CONFIDENCE, verbose=False)[0]
 
         # Draw the detections on a transparent layer, then turn it into a mask
         suggestion_layer_pil = Image.new("RGBA", base_pil.size, (0, 0, 0, 0))
@@ -865,10 +991,10 @@ def handle_suggest_click(editor_data, original_image, detection_mode=MODE_OBJECT
             return (
                 gr.HTML(none_msg, elem_classes="status-info"),
                 gr.DownloadButton(visible=False),
-                None,
+                NO_SUGGESTIONS,
                 gr.update(value=None, visible=False),
                 False,
-                original_image,
+                *refreshed_state,
             )
 
         # New suggestions replace the previous ones (brush strokes stay in the editor)
@@ -880,7 +1006,7 @@ def handle_suggest_click(editor_data, original_image, detection_mode=MODE_OBJECT
             pack_marks(mask),
             gr.update(value=screen_preview(render_marks_preview(base_pil, mask)), visible=True),
             True,
-            original_image,
+            *refreshed_state,
         )
 
     except Exception as e:
@@ -888,20 +1014,107 @@ def handle_suggest_click(editor_data, original_image, detection_mode=MODE_OBJECT
         return (
             gr.HTML("Error with Privacy Suggestions. Please try again or mark areas manually.", elem_classes="status-error"),
             gr.DownloadButton(visible=False),
-            gr.skip(),
-            gr.skip(),
-            gr.skip(),
-            gr.skip()
+            *([gr.skip()] * 6)
         )
+    finally:
+        forget_last_photo(model)
 
 def handle_clear_marks():
     """Removes all saved Privacy Suggestions areas (brush strokes are managed in the editor itself)."""
     return (
         gr.update(value=None, visible=False),
         gr.HTML("Privacy Suggestions removed - those red areas will no longer be blurred. Your brush strokes are kept; use the editor's eraser or undo to remove them.", elem_classes="status-info"),
-        None,
+        NO_SUGGESTIONS,
         False
     )
+
+OUTDATED_RESULT_MESSAGE = "You made a change, so the previous result was removed. Press Apply Blur to make a new one."
+# The same removal in the browser, so the old download is gone at once and not only when the server answers
+HIDE_RESULT_JS = "() => [{__type__: 'update', visible: false}, null]"
+
+
+def discard_outdated_result(current_temp_file_for_download):
+    """Removes the last result once the marks change, so a download never misses an area marked after it
+    was made. The button and image are cleared even if the file already expired here, because the browser
+    can still be showing them. Returns (download button, result image, download id)."""
+    remove_temp_file(current_temp_file_for_download)
+    return gr.DownloadButton(visible=False), None, None
+
+
+def with_result_removed(handler):
+    """Makes a handler that changes the marks also remove the last result, in the same event. A separate
+    event after it would come too late: if Apply Blur was pressed meanwhile, it would remove the new result.
+    The download id is an extra last input, and the outputs of discard_outdated_result come first."""
+    @functools.wraps(handler)  # Keeps the name that MARK_CHANGING_HANDLERS lists
+    def change_marks(*args):
+        *handler_args, current_temp_file_for_download = args
+        return *discard_outdated_result(current_temp_file_for_download), *handler(*handler_args)
+
+    # Gradio reads the signature to pass the tap position
+    signature = inspect.signature(handler)
+    download_id = inspect.Parameter(
+        "current_temp_file_for_download", inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        default=None if any(p.default is not p.empty for p in signature.parameters.values()) else inspect.Parameter.empty,
+    )
+    change_marks.__signature__ = signature.replace(parameters=[*signature.parameters.values(), download_id])
+    return change_marks
+
+
+def handle_drawing_or_strength_change(current_temp_file_for_download):
+    """discard_outdated_result plus a status, for changes that have no message of their own."""
+    had_result = bool(current_temp_file_for_download)
+    return (
+        *discard_outdated_result(current_temp_file_for_download),
+        gr.HTML(OUTDATED_RESULT_MESSAGE, elem_classes="status-info") if had_result else gr.skip(),
+    )
+
+
+def _waiting_events():
+    """Events in Gradio's queue that have not started yet, oldest first."""
+    queues = demo._queue.event_queue_per_concurrency_id.values()
+    return sorted((event for queue in queues for event in queue.queue), key=lambda event: event.enqueue_time)
+
+
+# Handlers that change what the next blur has to cover (or the photo itself)
+MARK_CHANGING_HANDLERS = {
+    "handle_file_upload", "handle_phone_tap", "handle_undo_tap", "handle_clear_taps",
+    "handle_suggest_click", "handle_clear_marks", "handle_drawing_or_strength_change",
+}
+
+
+def marks_change_waiting(session_hash):
+    """True when this visitor changed something while their blur was still running."""
+    return any(
+        event.session_hash == session_hash and event.fn.name in MARK_CHANGING_HANDLERS
+        for event in _waiting_events()
+    )
+
+
+def next_event_in_visitor_order():
+    """Replaces Queue.get_events: each visitor's events run one at a time, in the order they were made.
+    Otherwise a slow suggestion or blur run could put an older photo back over a newer upload, or drop a
+    tap made while it was running. Visitors don't wait for each other, except that Gradio still runs only
+    one blur, one suggestion run and so on at a time."""
+    queue = demo._queue
+    busy = {event.session_hash for job in queue.active_jobs if job for event in job}
+    for event in _waiting_events():
+        if event.session_hash in busy:
+            continue
+        busy.add(event.session_hash)  # This visitor's later events wait for this one
+        event_queue = queue.event_queue_per_concurrency_id[event.concurrency_id]
+        if event_queue.concurrency_limit is None or event_queue.current_concurrency < event_queue.concurrency_limit:
+            event_queue.queue.remove(event)
+            return [event], False, event.concurrency_id
+    return None
+
+
+async def push_with_visitor_limit(body, request, username):
+    """Replaces Queue.push: refuses a visitor who already has MAX_QUEUED_PER_VISITOR events waiting."""
+    waiting = sum(event.session_hash == body.session_hash for event in _waiting_events())
+    if waiting >= MAX_QUEUED_PER_VISITOR:
+        return False, "Too many changes at once. Please wait a moment and try again.", "queue_full"
+    return await _original_queue_push(body, request, username)
+
 
 def _tap_result(source, taps, message, css_class="status-info"):
     """(phone preview update, tap marks, status) for the tap handlers."""
@@ -938,6 +1151,8 @@ def handle_phone_tap(original_image, tap_marks, tap_size, evt: gr.SelectData):
     except (TypeError, ValueError):
         size_percent = DEFAULT_TAP_SIZE
     radius = size_percent / 100.0 * min(source.width, source.height) / 2.0
+    # At least one preview pixel, or the preview of a very long screenshot could not show the mark
+    radius = max(radius, source.width / preview_width, source.height / preview_height)
     taps.append((x, y, radius))
     return _tap_result(source, taps, _tap_count_message(taps))
 
@@ -959,26 +1174,29 @@ def handle_clear_taps(original_image):
     return _tap_result(source, [], "Taps cleared. Tap the photo to mark areas to blur.")
 
 
-def handle_layout_change(ui_mode, original_image, tap_marks=None):
+def handle_layout_change(ui_mode, original_image, tap_marks=None, editor_synced=None):
     """Shows Computer drawing editor or Phone tap preview. Does not empty ImageEditor (that sticks Gradio 6).
-    Returns (editor panel, editor, phone preview, status, editor-in-sync flag, phone tools)."""
+    Returns (editor panel, editor, phone preview, status, editor-in-sync flag, phone tools,
+    id of the photo in the editor)."""
     source = decode_stored_image(original_image)
     if ui_mode == MODE_COMPUTER:
-        editor = (
-            gr.update(value=editor_preview(source), visible=True)
-            if source is not None
-            else gr.update(visible=True)
-        )
+        # An editor that already holds this upload is not reloaded: that would erase its brush strokes
+        load_photo = source is not None and editor_synced is not True
+        editor = gr.update(value=editor_preview(source), visible=True) if load_photo else gr.update(visible=True)
+        # Without a stored photo (cleared or expired), the editor can still hold an earlier one
+        show_editor = source is not None
         return (
-            gr.update(visible=True),
+            gr.update(visible=show_editor),
             editor,
             gr.update(visible=False),
             gr.HTML(
-                "Computer layout. Draw with the brush or use Privacy Suggestions, then Apply Blur.",
+                "Computer layout. Draw with the brush or use Privacy Suggestions, then Apply Blur."
+                if show_editor else "Computer layout. Upload an image to begin.",
                 elem_classes="status-info",
             ),
-            True if source is not None else gr.skip(),  # Editor reloaded with the current upload
+            True if source is not None else gr.skip(),  # Editor holds the current upload
             gr.update(visible=False),
+            photo_id(original_image) if load_photo else gr.skip(),
         )
     uploaded = (
         gr.update(value=tap_view(source, tap_marks), visible=True)
@@ -992,6 +1210,7 @@ def handle_layout_change(ui_mode, original_image, tap_marks=None):
         gr.HTML(PHONE_DRAWING_LIMITATION, elem_classes="status-info"),
         gr.skip(),  # Editor keeps the current upload's strokes
         gr.update(visible=True),
+        gr.skip(),
     )
 
 
@@ -1010,7 +1229,7 @@ def detect_device_layout(request: gr.Request):
         )
     return (
         MODE_COMPUTER,
-        gr.update(visible=True),
+        gr.update(visible=False),  # The editor appears with the first photo
         gr.update(visible=False),
         gr.HTML("Ready. Upload an image to begin.", elem_classes="status-info status-bar"),
         gr.update(visible=False),
@@ -1150,6 +1369,7 @@ def privacy_notice_html(on_space=None):
     else:
         body = (
             "<strong>Privacy First:</strong> Images are processed on this computer and are not sent to another service. "
+            "If you opened this page from a link someone shared, the photo is uploaded to their computer instead. "
             "Downloads are new PNG files without the original photo's location or camera data. "
             "The AI models download once from Ultralytics if needed."
         )
@@ -1164,7 +1384,10 @@ def processing_location_line(on_space=None):
             "The page is in your browser. The photo is uploaded to this Hugging Face Space, where the blur runs. "
             "To keep a photo on your own computer, run Blur Tool locally."
         )
-    return "Images are processed on this computer and are not sent to another service."
+    return (
+        "Images are processed on this computer and are not sent to another service. "
+        "If you opened this page from a link someone shared, the photo is uploaded to their computer instead."
+    )
 
 
 def how_to_use_markdown(on_space=None):
@@ -1230,6 +1453,9 @@ with gr.Blocks(title="Blur Tool", delete_cache=(3600, 3600), analytics_enabled=F
     # Whether the drawing editor holds the current upload (False after a Phone-layout upload,
     # when the hidden editor may still hold an older image and its brush strokes).
     editor_synced_state = gr.State(None, time_to_live=SESSION_DATA_TTL_SECONDS)
+    # Which photo the drawing editor holds. Lives in the browser like the strokes do, so strokes sent while
+    # another photo is loading can be told apart from strokes on that photo.
+    editor_photo_id = gr.Textbox(value="", visible=False, interactive=False, label="")
     # Phone layout taps: list of (x, y, radius) circles in original-image pixels.
     tap_marks_state = gr.State(None, time_to_live=SESSION_DATA_TTL_SECONDS)
 
@@ -1276,6 +1502,7 @@ with gr.Blocks(title="Blur Tool", delete_cache=(3600, 3600), analytics_enabled=F
                     label="Image Editor",
                     type="pil",
                     sources=[],
+                    transforms=[],  # After a crop or resize, strokes no longer line up with the original photo
                     interactive=True,
                     brush=gr.Brush(
                         default_size=25,
@@ -1343,60 +1570,94 @@ with gr.Blocks(title="Blur Tool", delete_cache=(3600, 3600), analytics_enabled=F
     )
     layout_radio.change(
         fn=handle_layout_change,
-        inputs=[layout_radio, original_image_state, tap_marks_state],
-        outputs=[editor_panel, image_editor, uploaded_view, status_html, editor_synced_state, phone_tools],
+        inputs=[layout_radio, original_image_state, tap_marks_state, editor_synced_state],
+        outputs=[editor_panel, image_editor, uploaded_view, status_html, editor_synced_state, phone_tools, editor_photo_id],
     )
+    # Any change to the marks or the blur strength makes the last result outdated
+    # This comes before the server events: Gradio finishes a tap's earlier events before starting the next one
+    gr.on(
+        triggers=[
+            uploaded_view.select, undo_tap_button.click, clear_taps_button.click, suggest_button.click,
+            clear_marks_button.click, image_editor.input, blur_strength_slider.change,
+        ],
+        fn=None,
+        js=HIDE_RESULT_JS,
+        outputs=[download_button, output_image],
+    )
+    # The server drops the outdated result too
+    result_outputs = [download_button, output_image, temp_file_path_for_download_state]
     # Phone layout: tap the photo to mark areas
     uploaded_view.select(
-        fn=handle_phone_tap,
-        inputs=[original_image_state, tap_marks_state, tap_size_slider],
-        outputs=[uploaded_view, tap_marks_state, status_html],
+        fn=with_result_removed(handle_phone_tap),
+        inputs=[original_image_state, tap_marks_state, tap_size_slider, temp_file_path_for_download_state],
+        outputs=[*result_outputs, uploaded_view, tap_marks_state, status_html],
+        trigger_mode="multiple",  # Keep every tap, even if the previous one is still being drawn
+        show_progress="hidden",  # The loading overlay would catch the next tap
     )
     undo_tap_button.click(
-        fn=handle_undo_tap,
-        inputs=[original_image_state, tap_marks_state],
-        outputs=[uploaded_view, tap_marks_state, status_html],
+        fn=with_result_removed(handle_undo_tap),
+        inputs=[original_image_state, tap_marks_state, temp_file_path_for_download_state],
+        outputs=[*result_outputs, uploaded_view, tap_marks_state, status_html],
+        show_progress_on=[uploaded_view, status_html],
     )
     clear_taps_button.click(
-        fn=handle_clear_taps,
-        inputs=[original_image_state],
-        outputs=[uploaded_view, tap_marks_state, status_html],
+        fn=with_result_removed(handle_clear_taps),
+        inputs=[original_image_state, temp_file_path_for_download_state],
+        outputs=[*result_outputs, uploaded_view, tap_marks_state, status_html],
+        show_progress_on=[uploaded_view, status_html],
     )
     # File uploader actions
     file_uploader.upload(
         fn=handle_file_upload,
         inputs=[file_uploader, temp_file_path_for_download_state, layout_radio],
-        outputs=[image_editor, status_html, download_button, output_image, temp_file_path_for_download_state, original_image_state, marks_state, marks_preview, suggestions_pending, uploaded_view, editor_panel, editor_synced_state, tap_marks_state]
+        outputs=[image_editor, status_html, download_button, output_image, temp_file_path_for_download_state, original_image_state, marks_state, marks_preview, suggestions_pending, uploaded_view, editor_panel, editor_synced_state, tap_marks_state, editor_photo_id],
     )
     file_uploader.clear(
         fn=handle_file_upload,
         inputs=[file_uploader, temp_file_path_for_download_state, layout_radio],
-        outputs=[image_editor, status_html, download_button, output_image, temp_file_path_for_download_state, original_image_state, marks_state, marks_preview, suggestions_pending, uploaded_view, editor_panel, editor_synced_state, tap_marks_state]
+        outputs=[image_editor, status_html, download_button, output_image, temp_file_path_for_download_state, original_image_state, marks_state, marks_preview, suggestions_pending, uploaded_view, editor_panel, editor_synced_state, tap_marks_state, editor_photo_id],
     )
     
     # Blur button actions
     blur_button.click(
         fn=handle_blur_click,
-        inputs=[image_editor, original_image_state, marks_state, suggestions_pending, temp_file_path_for_download_state, blur_strength_slider, editor_synced_state, tap_marks_state],
-        outputs=[output_image, status_html, download_button, temp_file_path_for_download_state, marks_preview, suggestions_pending, original_image_state, marks_state, editor_synced_state, tap_marks_state]
+        inputs=[image_editor, original_image_state, marks_state, suggestions_pending, temp_file_path_for_download_state, blur_strength_slider, editor_synced_state, tap_marks_state, editor_photo_id],
+        outputs=[output_image, status_html, download_button, temp_file_path_for_download_state, marks_preview, suggestions_pending, original_image_state, marks_state, editor_synced_state, tap_marks_state],
     )
     
     # Suggest button actions
     suggest_button.click(
-        fn=handle_suggest_click,
-        inputs=[image_editor, original_image_state, detection_mode_radio, editor_synced_state],
-        outputs=[status_html, download_button, marks_state, marks_preview, suggestions_pending, original_image_state]
+        fn=with_result_removed(handle_suggest_click),
+        inputs=[image_editor, original_image_state, detection_mode_radio, editor_synced_state, tap_marks_state, temp_file_path_for_download_state],
+        outputs=[*result_outputs, status_html, download_button, marks_state, marks_preview, suggestions_pending, original_image_state, editor_synced_state, tap_marks_state],
+        show_progress_on=[status_html, marks_preview],
     )
 
     # Clear marks button actions
     clear_marks_button.click(
-        fn=handle_clear_marks,
-        inputs=[],
-        outputs=[marks_preview, status_html, marks_state, suggestions_pending]
+        fn=with_result_removed(handle_clear_marks),
+        inputs=[temp_file_path_for_download_state],
+        outputs=[*result_outputs, marks_preview, status_html, marks_state, suggestions_pending],
+        show_progress_on=[marks_preview, status_html],
     )
+
+    # Drawing and the blur strength
+    gr.on(
+        triggers=[image_editor.input, blur_strength_slider.change],
+        fn=handle_drawing_or_strength_change,
+        inputs=[temp_file_path_for_download_state],
+        outputs=[*result_outputs, status_html],
+        show_progress="hidden",
+    )
+
+    # The AGPL asks for a visible link to the source when others use the app over a network
+    gr.Markdown("[Source code](https://github.com/MRFrazer25/Blur-Tool) (AGPL-3.0)")
 
 # Limit how many requests can wait at once, so a flood is turned away instead of piling up
 demo.queue(max_size=MAX_QUEUED_REQUESTS)
+_original_queue_push = demo._queue.push
+demo._queue.push = push_with_visitor_limit
+demo._queue.get_events = next_event_in_visitor_order
 
 # Start cleanup and inject launch limits even when this file is imported
 # (`gradio app.py`, Hugging Face Spaces) rather than run as `__main__`.
